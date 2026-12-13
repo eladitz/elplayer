@@ -29,7 +29,25 @@ VLC_APP=${VLC_APP:-/Applications/VLC.app}
 if [[ -d $VLC_APP/Contents/MacOS/lib ]]; then
     mkdir -p "$APP/Contents/Frameworks/vlc"
     ditto "$VLC_APP/Contents/MacOS/lib" "$APP/Contents/Frameworks/vlc/lib"
-    ditto "$VLC_APP/Contents/MacOS/plugins" "$APP/Contents/Frameworks/vlc/plugins"
+    # Only what local-file playback needs (VLC ships 337 plugins, ~88 MB: streaming, encoders, GUI, effects).
+    plugins=(
+        filesystem cache_read cache_block prefetch inflate skiptags                       # reading files
+        mkv avi asf ogg mp4 ps ts es h26x mpgv vc1 real nuv nsv rawdv rawvid pva ty wav flacsys  # containers
+        avcodec videotoolbox dav1d theora vorbis opus flac faad mpg123 araw lpcm adpcm     # decoders
+        packetizer_a52 packetizer_av1 packetizer_copy packetizer_dts packetizer_flac packetizer_h264
+        packetizer_hevc packetizer_mlp packetizer_mpeg4audio packetizer_mpeg4video
+        packetizer_mpegaudio packetizer_mpegvideo packetizer_vc1
+        subsdec spudec freetype                                                            # subtitles
+        vout_macosx caopengllayer glconv_cvpx cvpx swscale yuvp i420_rgb i420_nv12 i420_10_p010
+        i422_i420 yuy2_i420 yuy2_i422 grey_yuv rv32 deinterlace transform                  # picture
+        auhal audio_format float_mixer integer_mixer trivial_channel_mixer simple_channel_mixer
+        remap speex_resampler ugly_resampler                                                # sound
+        logger console_logger dummy                                                         # plumbing
+    )
+    mkdir -p "$APP/Contents/Frameworks/vlc/plugins"
+    for p in "${plugins[@]}"; do
+        cp "$VLC_APP/Contents/MacOS/plugins/lib${p}_plugin.dylib" "$APP/Contents/Frameworks/vlc/plugins/"
+    done
 else
     echo "No VLC at $VLC_APP: building without MKV/WebM/WMV/FLV support"
 fi
