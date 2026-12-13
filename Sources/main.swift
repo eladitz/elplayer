@@ -1,23 +1,19 @@
-// Elplayer — a native macOS video player.
-// Supports every format AVFoundation understands; navigates sibling videos in a folder.
+// Elplayer — a native macOS video player that steps through the other videos in a folder.
 
 import AppKit
-import AVFoundation
 import UniformTypeIdentifiers
 
 let VIDEO_EXTS: Set<String> = [
     "mp4", "mov", "m4v", "mkv", "webm", "avi", "wmv", "flv",
     "mpg", "mpeg", "m2v", "ts", "mts", "m2ts", "3gp", "3g2",
-    "ogv", "dv", "vob", "qt", "rm", "rmvb", "asf", "divx",
-    "f4v", "m4p", "m4b", "mxf", "hevc", "264", "265", "h264", "h265"
+    "ogv", "dv", "vob", "qt", "rm", "rmvb", "asf", "divx", "f4v", "mxf",
 ]
 
-// All video files in the same folder as `url`, sorted by name.
+// Every video in the same folder as `url`, in Finder order.
 func videosInFolder(_ url: URL) -> [URL] {
-    let dir = url.deletingLastPathComponent()
-    guard let items = try? FileManager.default.contentsOfDirectory(
-        at: dir, includingPropertiesForKeys: [.nameKey], options: .skipsHiddenFiles
-    ) else { return [url] }
+    let items = (try? FileManager.default.contentsOfDirectory(
+        at: url.deletingLastPathComponent(), includingPropertiesForKeys: nil, options: .skipsHiddenFiles
+    )) ?? []
     let videos = items
         .filter { VIDEO_EXTS.contains($0.pathExtension.lowercased()) }
         .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
@@ -27,7 +23,7 @@ func videosInFolder(_ url: URL) -> [URL] {
 // MARK: - AppDelegate
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var playerWindow: PlayerWindow?
+    private var playerWindow: PlayerWindow?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
@@ -49,9 +45,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func openDialog() {
         let panel = NSOpenPanel()
         panel.message = "Open a video file"
-        panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.audiovisualContent, .movie, .video, .mpeg4Movie, .quickTimeMovie]
+        panel.allowedContentTypes = [.audiovisualContent]
         panel.allowsOtherFileTypes = true
         if panel.runModal() == .OK, let url = panel.url {
             openVideo(url)
@@ -60,44 +55,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func openVideo(_ url: URL) {
-        // Accept anything AVFoundation might handle — not just known extensions
-        if playerWindow == nil {
-            playerWindow = PlayerWindow()
-            playerWindow?.onOpen = { [weak self] in self?.openDialog() }
-        }
-        playerWindow!.open(url: url)
-        playerWindow!.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+    private func openVideo(_ url: URL) {
+        let window = playerWindow ?? PlayerWindow()
+        playerWindow = window
+        window.open(url: url)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
     }
 
-    func buildMenu() {
-        let m = NSMenu()
+    private func buildMenu() {
+        let main = NSMenu()
+        func submenu(_ title: String) -> NSMenu {
+            let menu = NSMenu(title: title)
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.submenu = menu
+            main.addItem(item)
+            return menu
+        }
 
-        let app = NSMenu()
-        let ai = NSMenuItem(); ai.submenu = app; m.addItem(ai)
+        let app = submenu("Elplayer")
         app.addItem(withTitle: "About Elplayer", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        app.addItem(.separator())
-        app.addItem(withTitle: "Open…", action: #selector(openDialog), keyEquivalent: "o")
         app.addItem(.separator())
         app.addItem(withTitle: "Quit Elplayer", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
-        let file = NSMenu(title: "File")
-        let fi = NSMenuItem(title: "File", action: nil, keyEquivalent: ""); fi.submenu = file; m.addItem(fi)
+        let file = submenu("File")
         file.addItem(withTitle: "Open…", action: #selector(openDialog), keyEquivalent: "o")
+        file.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
 
-        let pb = NSMenu(title: "Playback")
-        let pi = NSMenuItem(title: "Playback", action: nil, keyEquivalent: ""); pi.submenu = pb; m.addItem(pi)
-        let spaceItem = NSMenuItem(title: "Play / Pause", action: #selector(PlayerWindow.togglePlay), keyEquivalent: " ")
-        spaceItem.keyEquivalentModifierMask = []
-        pb.addItem(spaceItem)
-        pb.addItem(.separator())
-        pb.addItem(withTitle: "Previous Video", action: #selector(PlayerWindow.prevVideo), keyEquivalent: "[")
-        pb.addItem(withTitle: "Next Video", action: #selector(PlayerWindow.nextVideo), keyEquivalent: "]")
-        pb.addItem(.separator())
-        pb.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        let playback = submenu("Playback")
+        let play = NSMenuItem(title: "Play / Pause", action: #selector(PlayerWindow.togglePlay), keyEquivalent: " ")
+        play.keyEquivalentModifierMask = []
+        playback.addItem(play)
+        playback.addItem(.separator())
+        playback.addItem(withTitle: "Previous Video", action: #selector(PlayerWindow.prevVideo), keyEquivalent: "[")
+        playback.addItem(withTitle: "Next Video", action: #selector(PlayerWindow.nextVideo), keyEquivalent: "]")
+        playback.addItem(.separator())
+        let fs = NSMenuItem(title: "Toggle Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        fs.keyEquivalentModifierMask = [.command, .control]
+        playback.addItem(fs)
 
-        NSApp.mainMenu = m
+        NSApp.mainMenu = main
     }
 }
 
@@ -107,8 +104,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 enum Entry {
     static func main() {
         let app = NSApplication.shared
-        let del = AppDelegate()
-        app.delegate = del
+        let delegate = AppDelegate()
+        app.delegate = delegate
         app.setActivationPolicy(.regular)
         app.run()
     }

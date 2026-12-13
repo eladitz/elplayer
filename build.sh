@@ -65,13 +65,6 @@ cat > "$APP/Contents/Info.plist" <<PLIST
             </array>
         </dict>
     </array>
-    <key>CFBundleURLTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleURLName</key><string>Video File</string>
-            <key>CFBundleURLSchemes</key><array></array>
-        </dict>
-    </array>
 </dict>
 </plist>
 PLIST
