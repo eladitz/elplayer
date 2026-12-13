@@ -17,10 +17,22 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 for arch in arm64 x86_64; do
     swiftc -parse-as-library -swift-version 5 -O \
         -target $arch-apple-macos14 "${FLAGS[@]}" \
+        -Xlinker -rpath -Xlinker @executable_path/../Frameworks/vlc/lib \
         Sources/*.swift -o build/Elplayer-$arch
 done
 lipo -create build/Elplayer-arm64 build/Elplayer-x86_64 -output "$APP/Contents/MacOS/Elplayer"
 rm build/Elplayer-arm64 build/Elplayer-x86_64
+
+# libvlc and its plugins, for the formats AVFoundation can't open (MKV, WebM, WMV, FLV, …).
+# Taken from an installed VLC (Apple silicon only); without it Elplayer still builds and plays the rest.
+VLC_APP=${VLC_APP:-/Applications/VLC.app}
+if [[ -d $VLC_APP/Contents/MacOS/lib ]]; then
+    mkdir -p "$APP/Contents/Frameworks/vlc"
+    ditto "$VLC_APP/Contents/MacOS/lib" "$APP/Contents/Frameworks/vlc/lib"
+    ditto "$VLC_APP/Contents/MacOS/plugins" "$APP/Contents/Frameworks/vlc/plugins"
+else
+    echo "No VLC at $VLC_APP: building without MKV/WebM/WMV/FLV support"
+fi
 
 swift Icon.swift build/Elplayer.iconset
 iconutil -c icns build/Elplayer.iconset -o "$APP/Contents/Resources/Elplayer.icns"

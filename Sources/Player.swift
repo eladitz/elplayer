@@ -1,7 +1,6 @@
 // Player.swift — PlayerWindow, PlayerView, seek bar, controls overlay.
 
 import AppKit
-import AVKit
 
 // MARK: - Helpers
 
@@ -42,7 +41,7 @@ private func formatTime(_ seconds: Double) -> String {
 final class SeekBar: NSControl {
     var value: Double = 0 { didSet { needsDisplay = true } }   // 0…1
 
-    private var isDragging = false
+    private(set) var isDragging = false
     private var isHovered = false
     private var tracking: NSTrackingArea?
 
@@ -179,21 +178,19 @@ final class PlayerView: NSView {
     var hasPrev = false { didSet { updateNavButtons() } }
     var hasNext = false { didSet { updateNavButtons() } }
 
-    // One player for the window's lifetime, so volume and mute carry across videos.
-    private let player = AVPlayer()
-    private let avView: AVPlayerView = {
-        let v = AVPlayerView()
-        v.controlsStyle = .none
-        v.translatesAutoresizingMaskIntoConstraints = false
-        return v
-    }()
-    private var timeObserver: Any?
-    private var endObserver: Any?
-    private var playingKVO: NSKeyValueObservation?
-    private var statusKVO: NSKeyValueObservation?
-    private var duration: Double = 0
-    private var isSeeking = false
-    private var isPlaying: Bool { player.timeControlStatus != .paused }
+    // Engines live as long as the window; volume and mute are kept here so they carry across videos.
+    private let videoHost = NSView()
+    private let avEngine = AVEngine()
+    private lazy var vlcEngine: VLCEngine? = VLCEngine()
+    private lazy var engine: PlaybackEngine = avEngine
+    private var url: URL?
+    private var volume: Float = 1
+    private var muted = false
+    private var ticker: Timer?
+    private var wasPlaying = false
+    private var endHandled = false
+    private var settled = false   // this file's size is fitted or its message is shown
+    private var isPlaying: Bool { engine.isPlaying }
 
     private let controls = NSView()
     private let gradient = CAGradientLayer()
@@ -239,15 +236,15 @@ final class PlayerView: NSView {
         wantsLayer = true
         layer?.backgroundColor = CGColor.black
 
-        avView.player = player
-        addSubview(avView)
+        videoHost.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(videoHost)
         addSubview(messageLabel)
         addSubview(titleLabel)
         NSLayoutConstraint.activate([
-            avView.topAnchor.constraint(equalTo: topAnchor),
-            avView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            avView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            avView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            videoHost.topAnchor.constraint(equalTo: topAnchor),
+            videoHost.leadingAnchor.constraint(equalTo: leadingAnchor),
+            videoHost.trailingAnchor.constraint(equalTo: trailingAnchor),
+            videoHost.bottomAnchor.constraint(equalTo: bottomAnchor),
 
             messageLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
             messageLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -259,13 +256,12 @@ final class PlayerView: NSView {
             titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -80),
         ])
         setupControls()
+        show(avEngine)
 
-        timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main
-        ) { [weak self] time in self?.updateTime(time) }
-        playingKVO = player.observe(\.timeControlStatus) { [weak self] _, _ in
-            DispatchQueue.main.async { self?.playbackStateChanged() }
-        }
+        // One tick drives the UI for both engines: time, play state, end of file, size, failures.
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(t, forMode: .common)
+        ticker = t
         registerForDraggedTypes([.fileURL])
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -350,11 +346,10 @@ final class PlayerView: NSView {
         updateNavButtons()
     }
 
-    // AVPlayerView swallows mouse events; route them here so clicks and drag-to-move work.
+    // Engine views swallow mouse events; route them here so clicks and drag-to-move work.
     override func hitTest(_ point: NSPoint) -> NSView? {
         let v = super.hitTest(point)
-        if let v, v === avView || v.isDescendant(of: avView) { return self }
-        return v
+        return v?.isDescendant(of: videoHost) == true ? self : v
     }
 
     override func layout() {
@@ -365,69 +360,101 @@ final class PlayerView: NSView {
     // MARK: - Load
 
     func load(url: URL, title: String) {
-        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        self.url = url
         titleLabel.stringValue = title
         showMessage(nil)
-        duration = 0
+        settled = false
+        endHandled = false
         seekBar.value = 0
         timeLabel.stringValue = formatTime(0)
         durLabel.stringValue = formatTime(0)
-
-        let item = AVPlayerItem(url: url)
-        statusKVO = item.observe(\.status) { [weak self] item, _ in
-            guard item.status == .failed else { return }
-            DispatchQueue.main.async { self?.showMessage("Can't play this file — its format isn't supported.") }
-        }
-        endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
-        ) { [weak self] _ in self?.onEnded?() }
-        player.replaceCurrentItem(with: item)
-        player.play()
+        start(url, on: avEngine)
         showControls(autoHide: true)
+    }
 
-        Task { @MainActor [weak self] in
-            let asset = item.asset
-            let playable = (try? await asset.load(.isPlayable)) ?? false
-            let track = try? await asset.loadTracks(withMediaType: .video).first
-            let size = try? await track?.load(.naturalSize)
-            let transform = try? await track?.load(.preferredTransform)
-            let secs = (try? await asset.load(.duration)).map(CMTimeGetSeconds) ?? 0
+    private func start(_ url: URL, on next: PlaybackEngine) {
+        if next !== engine { engine.stop() }
+        show(next)
+        next.load(url)
+        next.setVolume(volume, muted: muted)
+    }
 
-            // The user may have moved on to another video while this one loaded.
-            guard let self, self.player.currentItem === item else { return }
-            self.duration = secs.isFinite ? secs : 0
-            self.durLabel.stringValue = formatTime(self.duration)
-            if !playable {
-                self.showMessage("Can't play this file — its format isn't supported.")
-            } else if let size {
-                let s = size.applying(transform ?? .identity)
-                if s.width != 0 && s.height != 0 {
-                    (self.window as? PlayerWindow)?.fitToVideo(size: CGSize(width: abs(s.width), height: abs(s.height)))
+    private func show(_ next: PlaybackEngine) {
+        engine.view.isHidden = true
+        engine = next
+        if next.view.superview == nil {
+            next.view.frame = videoHost.bounds
+            next.view.autoresizingMask = [.width, .height]
+            videoHost.addSubview(next.view)
+        }
+        next.view.isHidden = false
+    }
+
+    private func tick() {
+        guard let url else { return }
+        if !settled {
+            switch engine.status {
+            case .loading:
+                break
+            case .video(let size):
+                settled = true
+                (window as? PlayerWindow)?.fitToVideo(size: size)
+            case .audioOnly:
+                settled = true
+                showMessage("No video in this file — audio only.")
+            case .failed:
+                if engine === avEngine, let vlc = vlcEngine {
+                    start(url, on: vlc)
+                } else {
+                    settled = true
+                    showMessage("Can't play this file — its format isn't supported.")
                 }
-            } else {
-                self.showMessage("No video in this file — audio only.")
             }
+        }
+
+        if isPlaying != wasPlaying {
+            wasPlaying = isPlaying
+            playbackStateChanged()
+        }
+
+        let d = engine.duration
+        durLabel.stringValue = formatTime(d)
+        if !seekBar.isDragging {
+            let t = engine.currentTime
+            timeLabel.stringValue = formatTime(t)
+            seekBar.value = d > 0 ? t / d : 0
+        }
+
+        if !engine.hasEnded {
+            endHandled = false
+        } else if !endHandled {
+            endHandled = true
+            onEnded?()
         }
     }
 
     // MARK: - Playback
 
     func togglePlay() {
-        guard let item = player.currentItem else { return }
-        if isPlaying { player.pause(); return }
-        if item.duration.isNumeric && item.currentTime() >= item.duration { player.seek(to: .zero) }
-        player.play()
+        guard url != nil else { return }
+        if isPlaying {
+            engine.pause()
+        } else {
+            if engine.hasEnded { engine.seek(to: 0) }
+            engine.play()
+        }
+        tick()
     }
 
     func seek(by seconds: Double) {
-        guard duration > 0 else { return }
-        let target = max(0, min(duration, CMTimeGetSeconds(player.currentTime()) + seconds))
-        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        let d = engine.duration
+        guard d > 0 else { return }
+        engine.seek(to: max(0, min(d, engine.currentTime + seconds)))
         showControls(autoHide: true)
     }
 
     func changeVolume(by delta: Double) {
-        setVolume(Double(player.volume) + delta)
+        setVolume(Double(volume) + delta)
         showControls(autoHide: true)
     }
 
@@ -447,23 +474,16 @@ final class PlayerView: NSView {
         if isPlaying { scheduleHide() } else { showControls(autoHide: false) }
     }
 
-    private func updateTime(_ time: CMTime) {
-        let secs = CMTimeGetSeconds(time)
-        guard !isSeeking, secs.isFinite else { return }
-        timeLabel.stringValue = formatTime(secs)
-        if duration > 0 { seekBar.value = secs / duration }
-    }
-
     private func setVolume(_ v: Double) {
-        player.isMuted = false
-        player.volume = Float(max(0, min(1, v)))
+        volume = Float(max(0, min(1, v)))
+        muted = false
+        engine.setVolume(volume, muted: muted)
         syncVolume()
     }
 
     private func syncVolume() {
-        let v = Double(player.volume)
-        volSlider.doubleValue = v
-        let name = player.isMuted || v == 0 ? "speaker.slash.fill" : v < 0.4 ? "speaker.fill" : "speaker.wave.2.fill"
+        volSlider.doubleValue = Double(volume)
+        let name = muted || volume == 0 ? "speaker.slash.fill" : volume < 0.4 ? "speaker.fill" : "speaker.wave.2.fill"
         volBtn.image = symbol(name, 16)
     }
 
@@ -471,7 +491,7 @@ final class PlayerView: NSView {
     private func showMessage(_ text: String?) {
         messageLabel.stringValue = text ?? ""
         messageLabel.isHidden = text == nil
-        avView.isHidden = text != nil
+        videoHost.isHidden = text != nil
     }
 
     // MARK: - Control actions
@@ -480,16 +500,18 @@ final class PlayerView: NSView {
     @objc private func doPrev() { onPrev?() }
     @objc private func doNext() { onNext?() }
     @objc private func volChanged() { setVolume(volSlider.doubleValue) }
-    @objc private func toggleMute() { player.isMuted.toggle(); syncVolume() }
     @objc private func toggleFullscreen() { window?.toggleFullScreen(nil) }
 
+    @objc private func toggleMute() {
+        muted.toggle()
+        engine.setVolume(volume, muted: muted)
+        syncVolume()
+    }
+
     @objc private func seekBarChanged() {
-        guard duration > 0 else { return }
-        isSeeking = true
-        player.seek(to: CMTime(seconds: seekBar.value * duration, preferredTimescale: 600),
-                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            DispatchQueue.main.async { self?.isSeeking = false }
-        }
+        let d = engine.duration
+        guard d > 0 else { return }
+        engine.seek(to: seekBar.value * d)
     }
 
     // MARK: - Controls visibility (title fades with them)

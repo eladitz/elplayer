@@ -21,6 +21,11 @@ helpers() {   # codesign arguments for each helper
     [[ -d "$APP/Contents/Helpers" ]] || return 0
     for tool in "$APP"/Contents/Helpers/*(N); do codesign --force "$@" "$tool"; done
 }
+libraries() {   # codesign arguments for bundled dylibs (Elplayer's libvlc), re-signed as ours so they load
+    local libs=("$APP"/Contents/Frameworks/**/*.dylib(N))
+    (( ${#libs} )) && codesign --force "$@" "${libs[@]}"
+    return 0
+}
 INHERIT=$(mktemp)
 cat > "$INHERIT" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -41,6 +46,7 @@ appstore)
     # Files carry extended attributes (like "downloaded from the internet" on the profile); the App Store
     # refuses packages that contain any, so strip them all before signing.
     xattr -cr "$APP"
+    libraries --options runtime --sign "$ID"
     helpers --options runtime --entitlements "$INHERIT" --sign "$ID"
     # The profile's app and team identifiers, plus the sandbox entitlements.
     WORK=$(mktemp -d)
@@ -51,6 +57,7 @@ appstore)
     rm -rf "$WORK"
     ;;
 sandbox-test)
+    libraries --sign -
     helpers --entitlements "$INHERIT" --sign -
     codesign --force --entitlements "$HERE/AppStore.entitlements" --sign - "$APP"
     ;;
@@ -59,14 +66,17 @@ sandbox-test)
     [[ -f "$HERE/Direct.entitlements" ]] && EXTRA=(--entitlements "$HERE/Direct.entitlements")
     ID=$(identity "Developer ID Application")
     if [[ -n $ID ]]; then
+        libraries --options runtime --timestamp --sign "$ID"
         helpers --options runtime --timestamp --sign "$ID"
         codesign --force --options runtime --timestamp "${EXTRA[@]}" --sign "$ID" "$APP"
     elif [[ -f "$SIGNING/identity" ]]; then
         KEYCHAIN=$(ls "$SIGNING"/signing.keychain* | head -1)
         security unlock-keychain -p "$(cat "$SIGNING/password")" "$KEYCHAIN"
+        libraries --keychain "$KEYCHAIN" --sign "$(cat "$SIGNING/identity")"
         helpers --keychain "$KEYCHAIN" --sign "$(cat "$SIGNING/identity")"
         codesign --force --keychain "$KEYCHAIN" "${EXTRA[@]}" --sign "$(cat "$SIGNING/identity")" "$APP"
     else
+        libraries --sign -
         helpers --sign -
         codesign --force --sign - "$APP"
     fi
