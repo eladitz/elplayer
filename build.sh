@@ -1,0 +1,80 @@
+#!/bin/zsh
+# Builds Elplayer.app (Apple Silicon + Intel) with the Command Line Tools; no Xcode needed.
+#   ./build.sh               direct download build
+#   ./build.sh appstore      sandboxed Mac App Store build
+#   ./build.sh sandbox-test  App Store sandbox, ad-hoc signed, for local testing
+set -euo pipefail
+MODE=${1:-direct}
+BUILD=${BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}
+FLAGS=()
+[[ $MODE != direct ]] && FLAGS=(-D APPSTORE)
+cd "$(dirname "$0")"
+VERSION=1.0.0
+APP=build/Elplayer.app
+rm -rf "$APP" build/Elplayer.iconset
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+for arch in arm64 x86_64; do
+    swiftc -parse-as-library -swift-version 5 -O \
+        -target $arch-apple-macos14 "${FLAGS[@]}" \
+        Sources/*.swift -o build/Elplayer-$arch
+done
+lipo -create build/Elplayer-arm64 build/Elplayer-x86_64 -output "$APP/Contents/MacOS/Elplayer"
+rm build/Elplayer-arm64 build/Elplayer-x86_64
+
+swift Icon.swift build/Elplayer.iconset
+iconutil -c icns build/Elplayer.iconset -o "$APP/Contents/Resources/Elplayer.icns"
+rm -rf build/Elplayer.iconset
+
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Elplayer</string>
+    <key>CFBundleDisplayName</key><string>Elplayer</string>
+    <key>CFBundleIdentifier</key><string>com.itzkin.elplayer</string>
+    <key>CFBundleExecutable</key><string>Elplayer</string>
+    <key>CFBundleIconFile</key><string>Elplayer</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>CFBundleVersion</key><string>$BUILD</string>
+    <key>ITSAppUsesNonExemptEncryption</key><false/>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSHumanReadableCopyright</key><string>Elad Itzkin</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Video File</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.movie</string>
+                <string>public.video</string>
+                <string>public.mpeg</string>
+                <string>public.mpeg-4</string>
+                <string>com.apple.quicktime-movie</string>
+                <string>public.avi</string>
+                <string>public.3gpp</string>
+                <string>public.3gpp2</string>
+                <string>org.matroska.mkv</string>
+                <string>org.webmproject.webm</string>
+            </array>
+        </dict>
+    </array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>Video File</string>
+            <key>CFBundleURLSchemes</key><array></array>
+        </dict>
+    </array>
+</dict>
+</plist>
+PLIST
+
+./sign.sh "$APP" "$MODE"
+echo "Built $APP ($MODE)"
