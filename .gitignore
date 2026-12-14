@@ -1,4 +1,2 @@
-build/Elplayer.app
-build/Elplayer-arm64
-build/Elplayer-x86_64
-build/Elplayer.iconset
+build/
+.DS_Store

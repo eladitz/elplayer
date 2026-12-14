@@ -52,6 +52,9 @@ else
     echo "No VLC at $VLC_APP: building without MKV/WebM/WMV/FLV support"
 fi
 
+cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
+cp THIRD-PARTY.md "$APP/Contents/Resources/THIRD-PARTY.md"
+
 swift Icon.swift build/Elplayer.iconset
 iconutil -c icns build/Elplayer.iconset -o "$APP/Contents/Resources/Elplayer.icns"
 rm -rf build/Elplayer.iconset
